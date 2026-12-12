@@ -1,0 +1,113 @@
+name: build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  big:
+    name: Big build (PyTorch, CUDA 12.6)
+    runs-on: windows-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack source
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem -Path . -Filter *.zip | Select-Object -First 1
+          Write-Host "zip: $($zip.Name) $($zip.Length)"
+          Expand-Archive -Path $zip.FullName -DestinationPath src -Force
+          Get-ChildItem src
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: PyTorch for Maxwell (cu126)
+        run: pip install torch==2.9.0 torchaudio==2.9.0 --index-url https://download.pytorch.org/whl/cu126
+
+      - name: App dependencies
+        run: pip install coqui-tts PySide6 lameenc numpy soundfile pyinstaller sherpa-onnx
+
+      - name: Fetch XTTS-v2 into the app folder
+        shell: pwsh
+        env:
+          TTS_HOME: ${{ github.workspace }}\src\ceasar-voice-v1\tts
+          COQUI_TOS_AGREED: '1'
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:TTS_HOME | Out-Null
+          python -c "from TTS.api import TTS; TTS('tts_models/multilingual/multi-dataset/xtts_v2'); print('model ok')"
+          $sum = (Get-ChildItem $env:TTS_HOME -Recurse -File | Measure-Object -Property Length -Sum).Sum
+          Write-Host "model bytes: $sum"
+
+      - name: Arabic smoke test
+        shell: pwsh
+        env:
+          TTS_HOME: ${{ github.workspace }}\src\ceasar-voice-v1\tts
+          COQUI_TOS_AGREED: '1'
+        run: |
+          cd src\ceasar-voice-v1
+          python arabic_check.py
+          Get-ChildItem arabic_check.*
+
+      - name: Build the window
+        shell: pwsh
+        run: |
+          cd src\ceasar-voice-v1
+          pyinstaller --noconfirm --clean --windowed --name ceasarVoice --add-data "assets;assets" --add-data "tts;tts" --collect-all TTS --collect-all torch --collect-all torchaudio app.py
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Build setup
+        shell: pwsh
+        run: |
+          cd src\ceasar-voice-v1
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
+          Get-ChildItem dist\*.exe | Select-Object Name,Length
+
+      - name: Stage assets (split only if a file would exceed the 2 GiB cap)
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem src\ceasar-voice-v1\dist\ceasarVoice-Setup-*.exe | Select-Object -First 1
+          Write-Host "setup: $($setup.FullName) $($setup.Length)"
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          $limit = 1900MB
+          if ($setup.Length -lt $limit) {
+            Copy-Item $setup.FullName out\
+          } else {
+            $fs = [System.IO.File]::OpenRead($setup.FullName)
+            $buf = New-Object byte[] (64MB)
+            $i = 0
+            while ($fs.Position -lt $fs.Length) {
+              $path = "out\ceasarVoice-Setup-part$i"
+              $o = [System.IO.File]::Create($path)
+              $remain = $limit
+              while ($remain -gt 0 -and $fs.Position -lt $fs.Length) {
+                $read = $fs.Read($buf, 0, [Math]::Min($buf.Length, $remain))
+                if ($read -le 0) { break }
+                $o.Write($buf, 0, $read); $remain -= $read
+              }
+              $o.Close(); $i++
+            }
+            $fs.Close()
+            "Concatenate the parts in order (copy /b part0+part1 setup.exe) to get the setup file back." | Out-File -Encoding ascii out\README-join.txt
+          }
+          Copy-Item src\ceasar-voice-v1\arabic_check.wav out\  -ErrorAction SilentlyContinue
+          Copy-Item src\ceasar-voice-v1\arabic_check.mp3 out\  -ErrorAction SilentlyContinue
+          Get-ChildItem out | Select-Object Name,Length
+
+      - name: Publish release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}-big
+          name: ceasar Voice big build ${{ github.run_number }}
+          body: |
+            Big build: PyTorch app with XTTS-v2, CUDA 12.6 wheels for the Maxwell card.
+            arabic_check.mp3 is the Arabic sample rendered during the build.
+            If the setup arrived in parts, concatenate them in order.
+          files: out/*
+          fail_on_unmatched_files: false
